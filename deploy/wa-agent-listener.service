@@ -1,0 +1,50 @@
+[Unit]
+Description=WhatsApp Agent Platform listener (long-poll -> signed webhook)
+Documentation=file:///opt/wa-agent-listener/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Secrets live only in this root-owned file (chmod 600), never in the repo.
+EnvironmentFile=/etc/wa-agent-listener/env
+Environment=NODE_ENV=production
+Environment=STATE_DIR=/var/lib/wa-agent-listener
+WorkingDirectory=/opt/wa-agent-listener
+ExecStart=/usr/bin/node /opt/wa-agent-listener/src/main.js
+Restart=always
+RestartSec=5
+# Exit 78 = bad config: do not restart-loop on it.
+RestartPreventExitStatus=78
+KillSignal=SIGTERM
+TimeoutStopSec=40
+
+# Durable state: offset + recently delivered ids (atomic writes).
+DynamicUser=yes
+StateDirectory=wa-agent-listener
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

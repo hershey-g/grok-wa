@@ -1,0 +1,9 @@
+node_modules/
+.env
+*.env
+!.env.example
+state/
+*.tmp
+.lane-start.sh
+LANE-BRIEF.md
+artifacts/

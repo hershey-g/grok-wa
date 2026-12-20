@@ -1,0 +1,16 @@
+{
+  "name": "wa-agent-listener",
+  "version": "1.0.0",
+  "description": "Always-on WhatsApp Agent Platform long-poll listener that forwards inbound messages to a signed webhook",
+  "private": true,
+  "type": "module",
+  "main": "src/main.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "UNLICENSED"
+}
