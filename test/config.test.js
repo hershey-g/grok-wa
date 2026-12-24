@@ -377,3 +377,69 @@ test('startup: TYPING_STOP_ON_REPLY reaches the listener', () => {
     assert.equal(stdout.includes('"typing_stopped"'), expected);
   }
 });
+
+test('config: WEBHOOK_AUTH defaults to signature and accepts signature or bearer', () => {
+  for (const [value, expected] of [
+    [undefined, 'signature'], ['', 'signature'], [' \t ', 'signature'], ['signature', 'signature'],
+    [' signature ', 'signature'], ['bearer', 'bearer'], [' bearer ', 'bearer'],
+  ]) {
+    const { cfg, errors } = loadConfig({ ...base, WEBHOOK_AUTH: value });
+    assert.deepEqual(errors, []);
+    assert.equal(cfg.webhookAuth, expected, JSON.stringify(value));
+  }
+});
+
+test('config: an https webhook is still required with WEBHOOK_AUTH=bearer', () => {
+  for (const url of ['http://plain.test', 'http://hooks.example.test/x']) {
+    assert.deepEqual(loadConfig({ ...base, WEBHOOK_AUTH: 'bearer', WEBHOOK_URL: url }).errors, ['WEBHOOK_URL must be https']);
+  }
+});
+
+test('config: any other WEBHOOK_AUTH exits 78 before polling without logging the value or key', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  const noNetwork = 'data:text/javascript,globalThis.fetch%3D()%3D%3Eprocess.exit(99)';
+  const error = 'WEBHOOK_AUTH must be signature or bearer';
+  for (const value of ['Bearer', 'BEARER', 'Signature', 'basic', 'sig', 'none', base.WEBHOOK_SECRET]) {
+    assert.deepEqual(loadConfig({ ...base, WEBHOOK_AUTH: value }).errors, [error], value);
+  }
+  const result = spawnSync(process.execPath, ['--import', noNetwork, main], {
+    env: { ...base, STATE_DIR: tmpDir(), WEBHOOK_AUTH: 'INVALID-PRIVATE-VALUE' }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(result.status, 78);
+  assert.ok(result.stdout.includes(error));
+  assert.doesNotMatch(result.stdout + result.stderr, /INVALID-PRIVATE-VALUE|SHOULD-NOT-APPEAR|listener_started/);
+});
+
+test('startup: WEBHOOK_AUTH reaches the listener and failures never print the key', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  // Report which auth each webhook attempt used, without printing the key. Backoff waits are shortened.
+  const preload = `
+    const nativeSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => nativeSetTimeout(fn, Math.min(ms, 5), ...args);
+    const modes = [];
+    let polls = 0;
+    globalThis.fetch = async (input, init) => {
+      if (new URL(input).pathname.endsWith('/updates')) {
+        if (++polls > 1) { console.log(JSON.stringify({ modes })); process.exit(0); }
+        const message = { from: 'user:111', id: 'wamid.test', timestamp: '1796749200', type: 'text', text: { body: 'x' } };
+        return Response.json({ entry: [{ changes: [{ value: { messages: [message] } }] }], next_offset: 1 });
+      }
+      const headers = new Headers(init.headers);
+      const bearer = headers.get('authorization') === 'Bearer ' + process.env.WEBHOOK_SECRET;
+      modes.push([bearer, headers.has('authorization'), headers.has('x-hub-signature-256')]);
+      if (modes.length === 1) return new Response(null, { status: 401 });
+      if (modes.length === 2) throw new TypeError(JSON.stringify([...headers]));
+      return new Response(null, { status: 204 });
+    };
+  `;
+  for (const [value, mode] of [['', [false, false, true]], ['bearer', [true, true, false]]]) {
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, main], {
+      env: { ...base, START_MODE: 'all', STATE_DIR: tmpDir(), WEBHOOK_AUTH: value }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(status, 0);
+    assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)), { modes: [mode, mode, mode] });
+    assert.match(stdout, /"webhook_retry".*"status":401/);
+    assert.match(stdout, /"webhook_error"/);
+    assert.doesNotMatch(stdout + stderr, /SHOULD-NOT-APPEAR|v1=[0-9a-f]/);
+  }
+});

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createListener, buildPayload } from '../src/listener.js';
 import { createWhatsAppClient } from '../src/whatsapp.js';
 import { StateStore } from '../src/store.js';
-import { verifySignature } from '../src/sign.js';
+import { signatureHeader, verifySignature } from '../src/sign.js';
 import {
   API, WEBHOOK, SECRET, TOKEN, USER, tmpDir, fakeClock, json, mockFetch, isUpdates, isStatuses, isWebhook,
   updatesBody, textMsg, memLogger, offsetOf,
@@ -542,4 +542,93 @@ test('a persistent 4xx from the webhook never advances the offset (retried, same
   assert.equal(s.log.lines.filter((l) => l.includes('webhook_retry')).length, 8);
   assert.deepEqual(s.clock.sleeps, [1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000]);
   assert.ok(!s.log.lines.some((l) => l.includes('"forwarded"')));
+});
+
+for (const [label, opts] of [['default', {}], ['signature', { webhookAuth: 'signature' }]]) {
+  test(`webhook auth ${label}: sends exactly the signed headers and no Authorization`, async () => {
+    let sent;
+    const s = setup({
+      ...opts,
+      routes: [
+        [isUpdates, () => updatesBody([textMsg('wamid.auth', 'hi')], 500)],
+        [isWebhook, (url, call, count, init) => { sent = init.headers; return json(204); }],
+      ],
+    });
+    await s.listener.pollOnce();
+    const { body } = s.fetch.calls.find((c) => isWebhook(c.url));
+    const t = Math.floor(s.clock.now() / 1000);
+    assert.deepEqual(Object.entries(sent), [
+      ['Content-Type', 'application/json'],
+      ['X-Hub-Signature-256', signatureHeader(SECRET, body, t)],
+    ]);
+    assert.ok(verifySignature(SECRET, body, sent['X-Hub-Signature-256']));
+  });
+}
+
+test('webhook auth bearer: sends the key as Authorization and no signature', async () => {
+  let sent;
+  const s = setup({
+    webhookAuth: 'bearer',
+    routes: [
+      [isUpdates, () => updatesBody([textMsg('wamid.auth', 'hi')], 501)],
+      [isWebhook, (url, call, count, init) => { sent = init.headers; return json(204); }],
+    ],
+  });
+  await s.listener.pollOnce();
+  assert.deepEqual(sent, { 'Content-Type': 'application/json', Authorization: `Bearer ${SECRET}` });
+  assert.equal(s.store.offset, '501');
+});
+
+test('webhook auth bearer: every retry resends the key, and a 401 or network error never logs it', async () => {
+  const s = setup({
+    webhookAuth: 'bearer',
+    routes: [
+      [isUpdates, () => updatesBody([textMsg('wamid.auth', 'hi')], 502)],
+      [isWebhook, (url, call, count, init) => {
+        if (count === 1) return new Response(init.headers.Authorization, { status: 401 });
+        if (count === 2) {
+          const detail = JSON.stringify(init.headers);
+          throw new TypeError(`fetch failed ${detail}`, { cause: new Error(detail) });
+        }
+        return json(204);
+      }],
+    ],
+  });
+  await s.listener.pollOnce();
+  const hooks = s.fetch.calls.filter((c) => isWebhook(c.url));
+  assert.deepEqual(hooks.map((c) => c.headers.authorization), Array(3).fill(`Bearer ${SECRET}`));
+  assert.ok(hooks.every((c) => !('x-hub-signature-256' in c.headers)));
+  const records = s.log.lines.map(JSON.parse);
+  assert.equal(records.find((r) => r.event === 'webhook_retry')?.status, 401);
+  assert.equal(records.find((r) => r.event === 'webhook_error')?.status, 0);
+  const output = s.log.lines.join('\n');
+  assert.ok(!output.includes(SECRET));
+  assert.doesNotMatch(output, /bearer|authorization|x-hub-signature/i);
+});
+
+test('webhook auth bearer: a redirect is not followed and counts as a failure', async () => {
+  const modes = [];
+  const s = setup({
+    webhookAuth: 'bearer',
+    routes: [
+      [isUpdates, () => updatesBody([textMsg('wamid.auth', 'hi')], 503)],
+      [isWebhook, (url, call, count, init) => {
+        modes.push(init.redirect);
+        if (count === 2) s.listener.stop();
+        // Node returns the 3xx itself; the fetch standard returns an opaque redirect.
+        return count === 1
+          ? new Response(null, { status: 307, headers: { Location: 'https://other.example.test/wa' } })
+          : { type: 'opaqueredirect', status: 0, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+      }],
+    ],
+  });
+  await s.listener.pollOnce();
+  assert.deepEqual(modes, ['manual', 'manual']);
+  const hooks = s.fetch.calls.filter((c) => isWebhook(c.url));
+  assert.deepEqual(hooks.map((c) => c.headers.authorization), Array(2).fill(`Bearer ${SECRET}`));
+  assert.ok(s.fetch.calls.every((c) => isUpdates(c.url) || isWebhook(c.url)), 'no request to the redirect target');
+  assert.equal(s.store.offset, null);
+  assert.deepEqual(s.store.state.delivered, []);
+  const statuses = s.log.lines.map(JSON.parse).filter((r) => r.event === 'webhook_retry').map((r) => r.status);
+  assert.deepEqual(statuses, [307, 0]);
 });

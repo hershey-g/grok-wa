@@ -30,6 +30,7 @@ export function loadConfig(env = process.env) {
     token: need('WHATSAPP_AGENT_TOKEN'),
     webhookUrl: need('WEBHOOK_URL'),
     webhookSecret: need('WEBHOOK_SECRET'),
+    webhookAuth: env.WEBHOOK_AUTH?.trim() || 'signature',
     allowedSenders,
     ackSender: allowedSenders.includes(ackSender) && isDirectAckSender(ackSender) ? ackSender : null,
     openaiApiKey: (env.OPENAI_API_KEY || '').trim(),
@@ -52,6 +53,7 @@ export function loadConfig(env = process.env) {
   // Fail closed: without an allowlist nothing may be forwarded, so refuse to start.
   if (!cfg.allowedSenders.length) errors.push('ALLOWED_SENDERS is required');
   if (cfg.webhookUrl && !/^https:\/\//.test(cfg.webhookUrl)) errors.push('WEBHOOK_URL must be https');
+  if (!['signature', 'bearer'].includes(cfg.webhookAuth)) errors.push('WEBHOOK_AUTH must be signature or bearer');
   if (!['new', 'all'].includes(cfg.startMode)) errors.push('START_MODE must be new or all');
   if (!(cfg.pollsPerMinute >= 1 && cfg.pollsPerMinute <= MAX_POLLS_PER_MINUTE)) {
     errors.push(`POLLS_PER_MINUTE must be 1-${MAX_POLLS_PER_MINUTE}`);

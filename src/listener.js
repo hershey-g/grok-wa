@@ -122,6 +122,7 @@ export function createListener({
   pollsPerMinute = 14, pollTimeoutS = MAX_POLL_TIMEOUT_S, startMode = 'new',
   transcribeAttempts = 4, backoffOpts = {}, mediaInlineMaxBytes = DEFAULT_MEDIA_INLINE_MAX_BYTES,
   heartbeatFile, typingMaxSeconds = MAX_TYPING_SECONDS, typingStopOnReply = false,
+  webhookAuth = 'signature',
 }) {
   if (!webhookUrl) throw new Error('WEBHOOK_URL is required');
   if (!webhookSecret) throw new Error('WEBHOOK_SECRET is required');
@@ -429,14 +430,16 @@ export function createListener({
     let hasInlineMedia = payload.media?.data_base64 != null;
     const bo = new Backoff(backoffOpts);
     for (let attempt = 1; !signal.aborted; attempt++) {
-      // t is computed fresh for every attempt, retries included.
-      const sig = signatureHeader(webhookSecret, raw, Math.floor(now() / 1000));
+      // Built fresh for every attempt, retries included, so t is current. Never logged.
+      const auth = webhookAuth === 'bearer'
+        ? { Authorization: `Bearer ${webhookSecret}` }
+        : { [SIGNATURE_HEADER]: signatureHeader(webhookSecret, raw, Math.floor(now() / 1000)) };
       let status;
       let retryAfter = null;
       try {
         const res = await fetch(webhookUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', [SIGNATURE_HEADER]: sig },
+          headers: { 'Content-Type': 'application/json', ...auth },
           body: raw,
           redirect: 'manual',
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),

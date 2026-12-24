@@ -216,6 +216,12 @@ over `"<t>.<raw request body>"`, compare it in constant time, and reject a `t`
 more than a few minutes old. `verifySignature()` in `src/sign.js` is a
 reference implementation.
 
+`WEBHOOK_AUTH` selects how each POST is authenticated. `signature` (the default,
+also used when it is unset or blank) sends the header above. `bearer` sends
+`Authorization: Bearer <WEBHOOK_SECRET>` on every attempt and no
+`X-Hub-Signature-256` header, for receivers that expect the key itself. Any
+other value stops startup with exit code 78.
+
 ## Configuration
 
 | Variable | Required | Default | Notes |

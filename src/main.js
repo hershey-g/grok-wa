@@ -35,6 +35,7 @@ async function main() {
   const listener = createListener({
     wa, store, transcriber, log,
     webhookUrl: cfg.webhookUrl, webhookSecret: cfg.webhookSecret,
+    webhookAuth: cfg.webhookAuth,
     allowedSenders: cfg.allowedSenders, ackSender: cfg.ackSender,
     pollsPerMinute: cfg.pollsPerMinute, startMode: cfg.startMode,
     mediaInlineMaxBytes: cfg.mediaInlineMaxBytes,
