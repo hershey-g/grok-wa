@@ -1,7 +1,7 @@
 // Environment -> config. Secrets are read here and never logged.
 
 import { DEFAULT_API_BASE, DEFAULT_MEDIA_FETCH_TIMEOUT_MS } from './whatsapp.js';
-import { isDirectAckSender, MAX_POLLS_PER_MINUTE, MEDIA_DOWNLOAD_BUDGET_MS } from './listener.js';
+import { isDirectAckSender, MAX_POLLS_PER_MINUTE, MAX_TYPING_SECONDS, MEDIA_DOWNLOAD_BUDGET_MS } from './listener.js';
 import { DEFAULT_MEDIA_INLINE_MAX_BYTES, MAX_MEDIA_INLINE_BYTES } from './media.js';
 
 const MIN_MEDIA_FETCH_TIMEOUT_MS = 1000;
@@ -22,6 +22,8 @@ export function loadConfig(env = process.env) {
   const ackSender = (env.ACK_SENDER || '').trim();
   const inlineLimit = env.MEDIA_INLINE_MAX_BYTES?.trim();
   const mediaTimeout = env.MEDIA_FETCH_TIMEOUT_MS?.trim();
+  const typingMax = env.TYPING_MAX_SECONDS?.trim();
+  const typingStop = env.TYPING_STOP_ON_REPLY?.trim();
   const elevenLabsApiKey = env.ELEVENLABS_API_KEY?.trim() || '';
   const minCharsPerSec = elevenLabsApiKey ? env.TRANSCRIBE_MIN_CHARS_PER_SEC?.trim() : undefined;
   const cfg = {
@@ -39,6 +41,8 @@ export function loadConfig(env = process.env) {
     transcribeMinCharsPerSec: minCharsPerSec === undefined ? 5 : Number(minCharsPerSec),
     mediaInlineMaxBytes: inlineLimit === undefined ? DEFAULT_MEDIA_INLINE_MAX_BYTES : Number(inlineLimit),
     mediaTimeoutMs: mediaTimeout === undefined ? DEFAULT_MEDIA_FETCH_TIMEOUT_MS : Number(mediaTimeout),
+    typingMaxSeconds: typingMax === undefined ? MAX_TYPING_SECONDS : Number(typingMax),
+    typingStopOnReply: typingStop === '1',
     apiBase: (env.WHATSAPP_API_BASE || DEFAULT_API_BASE).trim(),
     stateDir: (env.STATE_DIR || '/var/lib/wa-agent-listener').trim(),
     heartbeatFile: env.HEARTBEAT_FILE?.trim() || undefined,
@@ -59,6 +63,12 @@ export function loadConfig(env = process.env) {
   if ((mediaTimeout !== undefined && !/^\d+$/.test(mediaTimeout)) ||
       cfg.mediaTimeoutMs < MIN_MEDIA_FETCH_TIMEOUT_MS || cfg.mediaTimeoutMs > MEDIA_DOWNLOAD_BUDGET_MS) {
     errors.push(`MEDIA_FETCH_TIMEOUT_MS must be an integer from ${MIN_MEDIA_FETCH_TIMEOUT_MS} to ${MEDIA_DOWNLOAD_BUDGET_MS}`);
+  }
+  if ((typingMax !== undefined && !/^\d+$/.test(typingMax)) || cfg.typingMaxSeconds > MAX_TYPING_SECONDS) {
+    errors.push(`TYPING_MAX_SECONDS must be an integer from 0 to ${MAX_TYPING_SECONDS}`);
+  }
+  if (typingStop !== undefined && typingStop !== '0' && typingStop !== '1') {
+    errors.push('TYPING_STOP_ON_REPLY must be 1 or 0');
   }
   if ((minCharsPerSec !== undefined && !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(minCharsPerSec)) ||
       !(cfg.transcribeMinCharsPerSec >= 0 && cfg.transcribeMinCharsPerSec <= 50)) {

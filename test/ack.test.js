@@ -24,14 +24,15 @@ function message(id, from = SENDER) {
 
 function setup({
   dir = tmpDir(), updates, statusResponse = () => json(200, {}), webhook = () => json(204),
-  allowedSenders = [SENDER], ackSender, clock = fakeClock(), log = memLogger(),
+  allowedSenders = [SENDER], ackSender, clock = fakeClock(), log = memLogger(), routes = [], ...listenerOpts
 }) {
-  const fetch = mockFetch([[isUpdates, updates], [isStatuses, statusResponse], [isWebhook, webhook]]);
+  const fetch = mockFetch([...routes, [isUpdates, updates], [isStatuses, statusResponse], [isWebhook, webhook]]);
   const store = new StateStore(dir);
   const wa = createWhatsAppClient({ token: TOKEN, apiBase: API, fetch });
   const listener = createListener({
     wa, store, log, fetch, now: clock.now, sleep: clock.sleep, allowedSenders, ackSender,
     webhookUrl: WEBHOOK, webhookSecret: SECRET, backoffOpts: { jitter: 0 },
+    ...listenerOpts,
   });
   return { dir, listener, store, fetch, clock, log };
 }
@@ -78,12 +79,12 @@ for (const { name, ackSender, allowedSenders, replyTo } of [
   });
 }
 
-test('one exact read and typing status per new update ID after its signed text webhook', async () => {
+test('one exact read and typing status per new update ID beside its signed text webhook', async () => {
   const bare = SENDER.slice('user:'.length);
   const batch = [message('one'), message('two', bare), message('three'), message('four', bare)];
   for (const [ackSender, expectedPostUrls] of [
-    [SENDER, [WEBHOOK, `${API}/statuses`, WEBHOOK, WEBHOOK, `${API}/statuses`, WEBHOOK]],
-    [bare, [WEBHOOK, WEBHOOK, `${API}/statuses`, WEBHOOK, WEBHOOK, `${API}/statuses`]],
+    [SENDER, [`${API}/statuses`, WEBHOOK, WEBHOOK, `${API}/statuses`, WEBHOOK, WEBHOOK]],
+    [bare, [WEBHOOK, `${API}/statuses`, WEBHOOK, WEBHOOK, `${API}/statuses`, WEBHOOK]],
   ]) {
     const s = setup({
       updates: () => updatesBody(batch, 17),
@@ -137,7 +138,7 @@ test('a secondary allowed sender is forwarded without a status POST', async () =
   assert.equal(s.store.offset, '23');
 });
 
-test('read and typing wait for the in-flight webhook to complete with 2xx', async (t) => {
+test('read and typing reach the API while the webhook is still pending', async (t) => {
   const inbound = message('pending-webhook');
   const response = Promise.withResolvers();
   const issued = Promise.withResolvers();
@@ -158,7 +159,7 @@ test('read and typing wait for the in-flight webhook to complete with 2xx', asyn
   response.resolve(json(204));
   await poll;
 
-  assert.equal(statusesWhilePending, 0);
+  assert.equal(statusesWhilePending, 1);
   assert.equal(deliveredWhilePending, false);
   assert.equal(offsetWhilePending, null);
   assert.deepEqual(statusIds(s), [inbound.id]);
@@ -171,9 +172,9 @@ test('a mixed batch forwards both allowed senders and posts a status for the exp
   const s = setup({ updates: () => updatesBody(batch, 24), allowedSenders: [SECONDARY, SENDER], ackSender: SENDER });
   await s.listener.pollOnce();
 
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`, WEBHOOK]);
   assert.deepEqual(posts(s).filter((c) => isWebhook(c.url)).map((c) => JSON.parse(c.body).update_id), batch.map((m) => m.id));
-  assert.equal(JSON.parse(posts(s)[2].body).message_id, batch[1].id);
+  assert.equal(JSON.parse(posts(s)[1].body).message_id, batch[1].id);
   assert.ok(!s.log.lines.some((l) => JSON.parse(l).event === 'ack_disabled'));
 });
 
@@ -189,7 +190,7 @@ test('an outgoing fromMe message with a fresh ID is forwarded without a status P
   assert.equal(s.store.offset, '25');
 });
 
-test('redelivery after an interrupted webhook acknowledges only after successful delivery across a restart', async () => {
+test('a restart between the typing call and the forward still forwards the message, without a second typing call', async () => {
   const updates = () => updatesBody([message('redelivery')], 18);
   const first = setup({
     updates, ackSender: SENDER,
@@ -201,23 +202,24 @@ test('redelivery after an interrupted webhook acknowledges only after successful
   await first.listener.pollOnce();
   assert.equal(first.store.offset, null);
   assert.deepEqual(first.store.state.delivered, []);
-  assert.deepEqual(first.store.state.acked, []);
+  assert.deepEqual(first.store.state.acked, ['wamid.test-redelivery']);
 
   const restarted = setup({ dir: first.dir, updates, ackSender: SENDER });
   await restarted.listener.pollOnce();
   await restarted.listener.pollOnce();
 
-  assert.deepEqual(posts(restarted).map((c) => c.url), [WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(restarted).map((c) => c.url), [WEBHOOK]);
   assert.equal(posts(restarted)[0].body, posts(first).find((c) => isWebhook(c.url)).body);
+  assert.equal(restarted.store.isKnown('wamid.test-redelivery'), true);
   assert.equal(restarted.store.offset, '18');
-  assert.deepEqual(posts(first).map((c) => c.url), [WEBHOOK, WEBHOOK]);
+  assert.deepEqual(posts(first).map((c) => c.url), [`${API}/statuses`, WEBHOOK, WEBHOOK]);
 });
 
 for (const [failure, error] of [
   ['network error', new TypeError('fetch failed')],
   ['timeout', new DOMException('request timed out', 'TimeoutError')],
 ]) {
-  test(`a webhook ${failure} leaves the message unread and delivery state unchanged`, async (t) => {
+  test(`a webhook ${failure} sends one typing call and leaves delivery state unchanged`, async (t) => {
     const inbound = message('failed-webhook');
     const s = setup({
       updates: () => updatesBody([inbound], 42), ackSender: SENDER,
@@ -230,10 +232,9 @@ for (const [failure, error] of [
     await s.listener.pollOnce();
 
     assert.equal(s.fetch.calls.filter((c) => isWebhook(c.url)).length, 2);
-    assert.deepEqual(statusIds(s), []);
+    assert.deepEqual(statusIds(s), [inbound.id]);
     const persisted = new StateStore(s.dir);
     assert.deepEqual(persisted.state.delivered, []);
-    assert.deepEqual(persisted.state.acked, []);
     assert.equal(persisted.offset, null);
   });
 }
@@ -246,18 +247,18 @@ test('a delivered duplicate is skipped before posting a status even if its first
     statusResponse: () => json(503),
   });
   await s.listener.pollOnce();
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK]);
   const persisted = new StateStore(s.dir);
   assert.equal(persisted.isKnown(delivered.id), true);
   assert.equal(persisted.offset, '26');
   assert.equal(s.store.isAcked(delivered.id), false);
 
   await s.listener.pollOnce();
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK]);
   assert.equal(s.store.offset, '27');
 });
 
-test('a synchronous ACK setup failure after 2xx still persists delivery and allows the next poll', async () => {
+test('a synchronous ACK setup failure still persists delivery and allows the next poll', async () => {
   const inbound = message('ack-setup-failed');
   const s = setup({ updates: (_url, _call, n) => updatesBody(n === 1 ? [inbound] : [], 42 + n), ackSender: SENDER });
   s.store.isAcked = () => { throw new Error(PRIVATE_DETAIL); };
@@ -348,7 +349,7 @@ test('a stalled status request times out after delivery and offset are saved', {
   await failed.promise;
   await settle();
   assert.equal(timedOut, true);
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`, `${API}/statuses`]);
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK, `${API}/statuses`]);
   assert.deepEqual(events(s, 'ack_failed'), [{
     level: 'warn', event: 'ack_failed', status: 0, error_name: 'AbortError',
     error_code: 'ABORT_ERR', timed_out: true, aborted: true, duration_ms: 5_000,
@@ -435,7 +436,7 @@ test('a failed status POST never falls back to a text message', async () => {
   });
   await s.listener.pollOnce();
   assert.ok(posts(s).every((c) => !new URL(c.url).pathname.endsWith('/messages')));
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK]);
 });
 
 async function assertForwardAfterFailedStatus(statusResponse, failures, { retry = false, ...opts } = {}) {
@@ -443,7 +444,7 @@ async function assertForwardAfterFailedStatus(statusResponse, failures, { retry 
   await s.listener.pollOnce();
   await settle();
   assert.equal(s.store.offset, '20');
-  assert.deepEqual(posts(s).map((c) => c.url), [WEBHOOK, `${API}/statuses`, ...(retry ? [`${API}/statuses`] : [])]);
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK, ...(retry ? [`${API}/statuses`] : [])]);
   assert.deepEqual(events(s, 'ack_failed'), failures.map((fields) => ({ level: 'warn', event: 'ack_failed', ...fields })));
   assert.ok(!s.log.lines.join('\n').includes(PRIVATE_DETAIL));
   s.listener.stop();
@@ -458,7 +459,7 @@ test('the 13th status request is skipped while forwarding, and capacity returns 
   });
   await s.listener.pollOnce();
 
-  assert.deepEqual(posts(s).map((c) => c.url), [...Array(12).fill([WEBHOOK, `${API}/statuses`]).flat(), WEBHOOK]);
+  assert.deepEqual(posts(s).map((c) => c.url), [...Array(12).fill([`${API}/statuses`, WEBHOOK]).flat(), WEBHOOK]);
   assert.deepEqual(posts(s).filter((c) => isWebhook(c.url)).map((c) => JSON.parse(c.body).update_id), batch.map((m) => m.id));
   assert.equal(s.store.offset, '21');
   assert.deepEqual(s.clock.sleeps, []);
@@ -466,7 +467,7 @@ test('the 13th status request is skipped while forwarding, and capacity returns 
 
   s.clock.t += 60_000;
   await s.listener.pollOnce();
-  assert.deepEqual(posts(s).slice(-2).map((c) => c.url), [WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts(s).slice(-2).map((c) => c.url), [`${API}/statuses`, WEBHOOK]);
   assert.equal(s.store.offset, '22');
 });
 
@@ -794,4 +795,448 @@ test('transport retries leave capacity for fresh initial acks', async (t) => {
   assert.deepEqual(statusIds(s).slice(8), fresh.map((msg) => msg.id));
   assert.equal(fresh.every((msg) => s.store.isKnown(msg.id)), true);
   assert.equal(fresh.slice(1).every((msg) => s.store.isAcked(msg.id)), true);
+});
+
+const MEDIA_URL = 'https://lookaside.fbsbx.com/test-voice';
+const isMedia = (u) => u === `${API}/media/test-voice`;
+const voice = (id) => ({
+  from: SENDER, id: `wamid.test-${id}`, timestamp: '1796749200', type: 'audio',
+  audio: { id: 'test-voice', mime_type: 'audio/ogg' },
+});
+
+test('typing starts while a voice note is still downloading', async (t) => {
+  const inbound = voice('downloading');
+  const download = Promise.withResolvers();
+  const s = setup({
+    updates: () => updatesBody([inbound], 50), ackSender: SENDER, routes: [[isMedia, () => download.promise]],
+  });
+  t.after(() => s.listener.stop());
+  const poll = s.listener.pollOnce();
+  await settle();
+  const early = posts(s).map((c) => c.url);
+  download.resolve(json(404));
+  await poll;
+
+  assert.deepEqual(early, [`${API}/statuses`]);
+  assert.deepEqual(statusIds(s), [inbound.id]);
+  assert.equal(JSON.parse(posts(s).at(-1).body).media.omitted_reason, 'download_failed');
+  assert.equal(s.store.offset, '50');
+});
+
+test('typing starts while a voice note is still being transcribed', async (t) => {
+  const inbound = voice('transcribing');
+  const started = Promise.withResolvers();
+  const transcript = Promise.withResolvers();
+  const s = setup({
+    updates: () => updatesBody([inbound], 51), ackSender: SENDER,
+    routes: [
+      [isMedia, () => json(200, { url: MEDIA_URL, mime_type: 'audio/ogg' })],
+      [(u) => u === MEDIA_URL, () => new Response('fake voice bytes')],
+    ],
+    transcriber: { enabled: true, transcribe: () => { started.resolve(); return transcript.promise; } },
+  });
+  t.after(() => s.listener.stop());
+  const poll = s.listener.pollOnce();
+  await started.promise;
+  const early = posts(s).map((c) => c.url);
+  transcript.resolve('Test transcript');
+  await poll;
+
+  assert.deepEqual(early, [`${API}/statuses`]);
+  assert.deepEqual(statusIds(s), [inbound.id]);
+  assert.equal(JSON.parse(posts(s).at(-1).body).transcript, 'Test transcript');
+  assert.equal(s.store.offset, '51');
+});
+
+test('a typing call that never answers does not delay the forward or the offset', async (t) => {
+  const inbound = message('hung-typing');
+  const s = setup({
+    updates: () => updatesBody([inbound], 52), ackSender: SENDER,
+    statusResponse: (_url, _call, _count, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }),
+  });
+  t.after(() => s.listener.stop());
+  await s.listener.pollOnce();
+  assert.deepEqual(posts(s).map((c) => c.url), [`${API}/statuses`, WEBHOOK]);
+  assert.equal(s.store.isAcked(inbound.id), false);
+  assert.equal(s.store.isKnown(inbound.id), true);
+  assert.equal(s.store.offset, '52');
+});
+
+test('webhook retries send one initial typing call, and refresh stops at the limit while the forward is still pending', async (t) => {
+  const clock = refreshClock(t);
+  const inbound = message('retrying-forward');
+  const held = Promise.withResolvers();
+  const s = setup({
+    clock, updates: () => updatesBody([inbound], 53), ackSender: SENDER, typingMaxSeconds: 60,
+    webhook: (_url, _call, count) => count < 4 ? json(503) : held.promise,
+    sleep: async () => {},
+  });
+  t.after(() => s.listener.stop());
+  const poll = s.listener.pollOnce();
+  await settle();
+  assert.equal(posts(s).filter((c) => isWebhook(c.url)).length, 4);
+  assert.deepEqual(statusIds(s), [inbound.id]);
+  for (let i = 0; i < 6; i++) {
+    t.mock.timers.tick(20_000);
+    await settle();
+  }
+  assert.equal(statuses(s).length, 3, 'initial call plus refreshes at 20 s and 40 s');
+  assert.equal(s.store.offset, null);
+  held.resolve(json(204));
+  await poll;
+  assert.equal(statuses(s).length, 3);
+  assert.equal(s.store.offset, '53');
+});
+
+for (const [typingMaxSeconds, expected] of [[undefined, 15], [0, 1], [20, 1], [50, 3], [300, 15]]) {
+  test(`a typing limit of ${typingMaxSeconds ?? 'the default'} sends ${expected} status calls in total`, async (t) => {
+    const clock = refreshClock(t);
+    const s = setup({
+      clock, updates: () => updatesBody([message('typing-limit')], 54), ackSender: SENDER, typingMaxSeconds,
+    });
+    t.after(() => s.listener.stop());
+    await s.listener.pollOnce();
+    await settle();
+    for (let i = 0; i < 20; i++) {
+      t.mock.timers.tick(20_000);
+      await settle();
+    }
+    assert.equal(statuses(s).length, expected);
+  });
+}
+
+test('shutdown while the webhook and typing call are both pending ends cleanly and forwards after a restart', { timeout: 5_000 }, async () => {
+  const inbound = message('stop-both');
+  const updates = () => updatesBody([inbound], 55);
+  const hang = (_url, _call, _count, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const first = setup({ updates, ackSender: SENDER, webhook: hang, statusResponse: hang });
+  // The first ever start skips messages older than itself; this one is not a backlog message.
+  first.store.commit((state) => { state.startedAt = 1; });
+  const run = first.listener.run();
+  await settle();
+  assert.equal(posts(first).length, 2);
+  first.listener.stop();
+  await run;
+  assert.equal(JSON.parse(first.log.lines.at(-1)).event, 'listener_stopped');
+  assert.equal(statuses(first).length, 1);
+  assert.equal(new StateStore(first.dir).offset, null);
+
+  const restarted = setup({ dir: first.dir, updates, ackSender: SENDER });
+  await restarted.listener.pollOnce();
+  assert.deepEqual(posts(restarted).filter((c) => isWebhook(c.url)).map((c) => JSON.parse(c.body).update_id), [inbound.id]);
+  assert.equal(restarted.store.offset, '55');
+});
+
+test('a backlog message skipped by START_MODE=new gets no typing call', async () => {
+  const s = setup({ updates: () => updatesBody([message('backlog')], 56), ackSender: SENDER });
+  s.store.commit((state) => { state.startedAt = 1796749201; });
+  await s.listener.pollOnce();
+  assert.deepEqual(posts(s), []);
+  assert.equal(s.store.offset, '56');
+});
+
+const SENT_AT = 1796749200; // textMsg's default timestamp
+const receipt = (id, { at = SENT_AT + 5, status = 'delivered', to = SENDER } = {}) =>
+  ({ id: `wamid.out-${id}`, status, recipient_id: to, timestamp: String(at) });
+
+/** An updates response with one entry per { messages, statuses }, in order. */
+function changesBody(changes, nextOffset) {
+  return json(200, { entry: changes.map((value) => ({ changes: [{ value }] })), next_offset: nextOffset });
+}
+
+/** Poll once per batch, then report which messages are refreshed 20 s later. */
+async function refreshedAfter(t, batches, opts = {}) {
+  const clock = refreshClock(t);
+  const s = setup({
+    clock, ackSender: SENDER, typingStopOnReply: true,
+    updates: (_url, _call, count) => changesBody(batches[count - 1], 60 + count), ...opts,
+  });
+  t.after(() => s.listener.stop());
+  for (let i = 1; i <= batches.length; i++) {
+    await s.listener.pollOnce();
+    await settle();
+    assert.equal(s.store.offset, String(60 + i));
+  }
+  const initial = statuses(s).length;
+  t.mock.timers.tick(20_000);
+  await settle();
+  return { s, refreshed: statusIds(s).slice(initial) };
+}
+
+/** Three refresh intervals, one at a time: one big tick would jump past the typing deadline. */
+async function tickRefreshes(t) {
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(20_000);
+    await settle();
+  }
+}
+
+const stops = (s) => events(s, 'typing_stopped');
+const STOPPED = { level: 'info', event: 'typing_stopped', reason: 'reply_receipt' };
+
+for (const status of ['delivered', 'read']) {
+  test(`a "${status}" receipt for a new reply stops the typing refresh and logs only the reason`, async (t) => {
+    const { s, refreshed } = await refreshedAfter(t, [
+      [{ messages: [message('answered')] }], [{ statuses: [receipt('answer', { status })] }],
+    ]);
+    assert.deepEqual(refreshed, []);
+    assert.deepEqual(stops(s), [STOPPED]);
+    await tickRefreshes(t);
+    assert.equal(statuses(s).length, 1);
+  });
+}
+
+test('a receipt keeps typing refreshing while the stop setting is off, which is the default', async (t) => {
+  const inbound = message('setting-off');
+  const { s, refreshed } = await refreshedAfter(t, [
+    [{ messages: [inbound] }], [{ statuses: [receipt('answer')] }],
+  ], { typingStopOnReply: undefined });
+  assert.deepEqual(refreshed, [inbound.id]);
+  assert.deepEqual(stops(s), []);
+});
+
+test('a receipt from the same second as the message stops the refresh', async (t) => {
+  const { refreshed } = await refreshedAfter(t, [
+    [{ messages: [message('same-second')] }], [{ statuses: [receipt('answer', { at: SENT_AT })] }],
+  ]);
+  assert.deepEqual(refreshed, []);
+});
+
+for (const [name, statusList] of [
+  ['older than the message', [receipt('earlier', { at: SENT_AT - 1 })]],
+  ['for another recipient', [receipt('other', { to: SECONDARY })]],
+]) {
+  test(`a receipt ${name} keeps typing refreshing`, async (t) => {
+    const inbound = message('unrelated-receipt');
+    const { s, refreshed } = await refreshedAfter(t, [[{ messages: [inbound] }], [{ statuses: statusList }]]);
+    assert.deepEqual(refreshed, [inbound.id]);
+    assert.deepEqual(stops(s), []);
+  });
+}
+
+test('a late "read" of an earlier answer keeps typing refreshing for the next message', async (t) => {
+  const next = { ...message('next-question'), timestamp: String(SENT_AT + 10) };
+  const { s, refreshed } = await refreshedAfter(t, [
+    [{ messages: [message('first-question')] }],
+    [{ statuses: [receipt('first-answer')] }],
+    [{ messages: [next] }],
+    [{ statuses: [receipt('first-answer', { at: SENT_AT + 12, status: 'read' })] }],
+  ]);
+  assert.deepEqual(refreshed, [next.id]);
+  assert.equal(stops(s).length, 1);
+});
+
+test('a "read" is late even when the first receipt was too old to stop anything', async (t) => {
+  const inbound = message('after-old-answer');
+  const { refreshed } = await refreshedAfter(t, [
+    [{ statuses: [receipt('old-answer', { at: SENT_AT - 5 })] }],
+    [{ messages: [inbound] }],
+    [{ statuses: [receipt('old-answer', { status: 'read' })] }],
+  ]);
+  assert.deepEqual(refreshed, [inbound.id]);
+});
+
+test('the set of seen outbound ids is bounded and drops the oldest first', async (t) => {
+  const old = Array.from({ length: 1_001 }, (_, i) => receipt(`old-${i}`, { at: SENT_AT - 5 }));
+  const inbound = message('bounded');
+  const recent = await refreshedAfter(t, [
+    [{ statuses: old }], [{ messages: [inbound] }], [{ statuses: [receipt('old-1', { status: 'read' })] }],
+  ]);
+  assert.deepEqual(recent.refreshed, [inbound.id]);
+  t.mock.timers.reset();
+  const dropped = await refreshedAfter(t, [
+    [{ statuses: old }], [{ messages: [inbound] }], [{ statuses: [receipt('old-0', { status: 'read' })] }],
+  ]);
+  assert.deepEqual(dropped.refreshed, []);
+});
+
+for (const [name, batch, stopped] of [
+  ['before its message', [{ statuses: [receipt('a')] }, { messages: [message('b')] }], false],
+  ['after its message', [{ messages: [message('b')] }, { statuses: [receipt('a')] }], true],
+  ['beside its message, one second newer', [{ messages: [message('b')], statuses: [receipt('a', { at: SENT_AT + 1 })] }], true],
+  // Nothing shows which came first, so typing stays on.
+  ['beside its message, from the same second', [{ messages: [message('b')], statuses: [receipt('a', { at: SENT_AT })] }], false],
+]) {
+  test(`one batch with a receipt ${name} ${stopped ? 'stops' : 'keeps'} the refresh`, async (t) => {
+    const { s, refreshed } = await refreshedAfter(t, [batch]);
+    assert.deepEqual(statusIds(s)[0], 'wamid.test-b', 'the first typing call is always sent');
+    assert.deepEqual(refreshed, stopped ? [] : ['wamid.test-b']);
+    assert.deepEqual(stops(s), stopped ? [STOPPED] : []);
+    assert.equal(posts(s).filter((c) => isWebhook(c.url)).length, 1);
+  });
+}
+
+test('a receipt between two messages in one batch leaves the newer message refreshing', async (t) => {
+  const newer = message('newer');
+  const { refreshed } = await refreshedAfter(t, [
+    [{ messages: [message('older')] }, { statuses: [receipt('older-answer')] }, { messages: [newer] }],
+  ]);
+  assert.deepEqual(refreshed, [newer.id]);
+});
+
+test('a newer message starts its own typing after a stop', async (t) => {
+  const newer = { ...message('after-stop'), timestamp: String(SENT_AT + 10) };
+  const { s, refreshed } = await refreshedAfter(t, [
+    [{ messages: [message('stopped')] }], [{ statuses: [receipt('answer')] }], [{ messages: [newer] }],
+  ]);
+  assert.deepEqual(statusIds(s), ['wamid.test-stopped', newer.id, newer.id]);
+  assert.deepEqual(refreshed, [newer.id]);
+});
+
+test('malformed receipts are ignored and never mark an outbound id as seen', async (t) => {
+  const inbound = message('malformed');
+  const good = receipt('answer');
+  const bad = [
+    null, 7, 'text', [], {}, { ...good, id: undefined }, { ...good, id: '' }, { ...good, id: 5 },
+    { ...good, status: 'failed' }, { ...good, status: undefined }, { ...good, recipient_id: undefined },
+    ...[undefined, null, '', 'soon', '-1', '0', '1e10', [good.timestamp], {}].map((timestamp) => ({ ...good, timestamp })),
+  ];
+  const { s, refreshed } = await refreshedAfter(t, [
+    [{ messages: [inbound] }],
+    [{ statuses: bad }, ...[null, 'text', 7, {}, true].map((value) => ({ statuses: value })), {}],
+  ]);
+  assert.deepEqual(refreshed, [inbound.id]);
+  assert.deepEqual(stops(s), []);
+  // The same outbound id still counts once a valid receipt arrives.
+  s.fetch.calls.length = 0;
+  const next = setup({
+    clock: s.clock, ackSender: SENDER, typingStopOnReply: true,
+    updates: (_url, _call, count) => changesBody([[{ messages: [inbound] }], [{ statuses: bad }], [{ statuses: [good] }]][count - 1], count),
+  });
+  t.after(() => next.listener.stop());
+  for (let i = 0; i < 3; i++) await next.listener.pollOnce();
+  await settle();
+  assert.deepEqual(stops(next), [STOPPED]);
+});
+
+test('malformed statuses beside a message do not affect its forward or offset', async (t) => {
+  const inbound = message('beside-malformed');
+  const { s, refreshed } = await refreshedAfter(t, [[{ messages: [inbound], statuses: { length: 1 } }]]);
+  assert.equal(posts(s).filter((c) => isWebhook(c.url)).length, 1);
+  assert.deepEqual(refreshed, [inbound.id]);
+});
+
+test('a message without a usable timestamp keeps refreshing, since no receipt can be shown to be newer', async (t) => {
+  const inbound = { ...message('no-timestamp'), timestamp: undefined };
+  const { refreshed } = await refreshedAfter(t, [[{ messages: [inbound] }], [{ statuses: [receipt('answer')] }]]);
+  assert.deepEqual(refreshed, [inbound.id]);
+});
+
+test('a stop during the first typing call lets it finish but keeps the refresh from starting', async (t) => {
+  const clock = refreshClock(t);
+  const inbound = message('in-flight');
+  const response = Promise.withResolvers();
+  let firstSignal;
+  const s = setup({
+    clock, ackSender: SENDER, typingStopOnReply: true,
+    updates: (_url, _call, count) => changesBody([count === 1 ? { messages: [inbound] } : { statuses: [receipt('answer')] }], count),
+    statusResponse: (_url, _call, _count, { signal }) => { firstSignal = signal; return response.promise; },
+  });
+  t.after(() => s.listener.stop());
+  await s.listener.pollOnce();
+  await s.listener.pollOnce();
+  assert.deepEqual(stops(s), [STOPPED]);
+  assert.equal(firstSignal.aborted, false);
+  response.resolve(json(204));
+  await settle();
+  assert.equal(s.store.isAcked(inbound.id), true);
+  await tickRefreshes(t);
+  assert.deepEqual(statusIds(s), [inbound.id]);
+});
+
+test('a stop aborts a refresh that is in flight and schedules no other', async (t) => {
+  const clock = refreshClock(t);
+  let refreshSignal;
+  const s = setup({
+    clock, ackSender: SENDER, typingStopOnReply: true,
+    updates: (_url, _call, count) => changesBody([count === 1 ? { messages: [message('mid-refresh')] } : { statuses: [receipt('answer')] }], count),
+    statusResponse: (_url, _call, count, { signal }) => {
+      if (count === 1) return json(204);
+      refreshSignal = signal;
+      return new Promise((_, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }); });
+    },
+  });
+  t.after(() => s.listener.stop());
+  await s.listener.pollOnce();
+  await settle();
+  t.mock.timers.tick(20_000);
+  assert.equal(refreshSignal?.aborted, false);
+  await s.listener.pollOnce();
+  assert.equal(refreshSignal.aborted, true);
+  await settle();
+  await tickRefreshes(t);
+  assert.equal(statuses(s).length, 2);
+});
+
+test('a receipt takes effect while the webhook is still pending, and the forward finishes as usual', async (t) => {
+  const clock = refreshClock(t);
+  const older = message('waiting-older');
+  const held = message('held-forward', SECONDARY);
+  const webhook = Promise.withResolvers();
+  const s = setup({
+    clock, ackSender: SENDER, allowedSenders: [SENDER, SECONDARY], typingStopOnReply: true,
+    updates: (_url, _call, count) => changesBody(count === 1 ? [{ messages: [older] }]
+      : [{ messages: [held] }, { statuses: [receipt('answer')] }], 70 + count),
+    webhook: (_url, _call, count) => count === 1 ? json(204) : webhook.promise,
+  });
+  t.after(() => s.listener.stop());
+  await s.listener.pollOnce();
+  await settle();
+  const poll = s.listener.pollOnce();
+  await settle();
+  t.mock.timers.tick(20_000);
+  await settle();
+  assert.deepEqual(statusIds(s), [older.id], 'no refresh although the receipt is behind a pending forward');
+  assert.equal(s.store.isKnown(held.id), false);
+  assert.equal(s.store.offset, '71');
+  webhook.resolve(json(204));
+  await poll;
+  assert.equal(s.store.isKnown(held.id), true);
+  assert.equal(s.store.offset, '72');
+});
+
+test('a receipt behind its own message stops the refresh while that forward is still pending', async (t) => {
+  const clock = refreshClock(t);
+  const inbound = message('own-forward-pending');
+  const webhook = Promise.withResolvers();
+  const s = setup({
+    clock, ackSender: SENDER, typingStopOnReply: true, webhook: () => webhook.promise,
+    updates: () => changesBody([{ messages: [inbound] }, { statuses: [receipt('answer')] }], 80),
+  });
+  t.after(() => s.listener.stop());
+  const poll = s.listener.pollOnce();
+  await settle();
+  t.mock.timers.tick(20_000);
+  await settle();
+  assert.deepEqual(statusIds(s), [inbound.id]);
+  assert.equal(s.store.offset, null);
+  webhook.resolve(json(204));
+  await poll;
+  assert.equal(s.store.offset, '80');
+});
+
+test('a receipt scan that fails does not hold back messages listed before the bad part', async (t) => {
+  const inbound = message('scan-failure');
+  const s = setup({
+    ackSender: SENDER, typingStopOnReply: true,
+    updates: () => json(200, { entry: [{ changes: [{ value: { messages: [inbound] } }] }, { changes: 5 }], next_offset: 90 }),
+  });
+  t.after(() => s.listener.stop());
+  await assert.rejects(s.listener.pollOnce(), TypeError); // As without the setting: the offset stays put.
+  assert.equal(s.store.isKnown(inbound.id), true);
+  assert.equal(s.store.offset, null);
+  assert.deepEqual(events(s, 'receipt_scan_failed'), [{ level: 'warn', event: 'receipt_scan_failed' }]);
+});
+
+test('a malformed statuses list does not hide a valid receipt in the same batch', async (t) => {
+  const malformed = [null, 'text', 7, {}, true].map((value) => ({ statuses: value }));
+  const { s, refreshed } = await refreshedAfter(t, [
+    [{ messages: [message('hidden')] }], [...malformed, { statuses: [null, receipt('answer')] }],
+  ]);
+  assert.deepEqual(refreshed, []);
+  assert.deepEqual(events(s, 'receipt_scan_failed'), []);
 });

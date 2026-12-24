@@ -38,7 +38,8 @@ async function main() {
     allowedSenders: cfg.allowedSenders, ackSender: cfg.ackSender,
     pollsPerMinute: cfg.pollsPerMinute, startMode: cfg.startMode,
     mediaInlineMaxBytes: cfg.mediaInlineMaxBytes,
-    heartbeatFile: cfg.heartbeatFile,
+    heartbeatFile: cfg.heartbeatFile, typingMaxSeconds: cfg.typingMaxSeconds,
+    typingStopOnReply: cfg.typingStopOnReply,
   });
 
   let stopping = false;

@@ -6,8 +6,8 @@ message from an allowed sender (`ALLOWED_SENDERS`) to a webhook as signed JSON.
 Media can accompany the payload as inline bytes. The listener transcribes audio
 with OpenAI and can fall back to ElevenLabs Scribe.
 
-After a webhook returns 2xx, it also marks new inbound messages from the
-configured owner (`ACK_SENDER`) read and shows a typing indicator on a best-effort basis. It opens no listening
+As soon as it accepts a new message from the configured owner (`ACK_SENDER`), it
+also marks it read and shows a typing indicator on a best-effort basis. It opens no listening
 port. Run only one poller per API token.
 
 - Node.js ≥ 22, **zero npm dependencies** (built-in `fetch`, `crypto`, `node:test`).
@@ -20,9 +20,9 @@ GET /updates?offset=N&limit=100&timeout=25   (one poller, ≤15 polls/min)
    │ 200 → for each entry[].changes[].value.messages[], in order:
    │        sender not in ALLOWED_SENDERS? → drop (log id + count), next message
    │        already forwarded? → skip, next message
+   │        start read and typing status if eligible → POST /statuses (not awaited)
    │        media? → GET /media/<id> → GET url → transcribe audio (OpenAI, optional Scribe fallback)
    │        POST WEBHOOK_URL (signed), retry with backoff until 2xx
-   │        start read and typing status if eligible → POST /statuses
    │        record update_id as delivered if present  (atomic state write)
    │      then persist next_offset                   (atomic state write)
    │ 204 → re-poll with the same offset
@@ -63,16 +63,24 @@ GET /updates?offset=N&limit=100&timeout=25   (one poller, ≤15 polls/min)
   Messages marked `fromMe: true` and messages without an ID follow
   the regular webhook path without a status POST. The listener uses the existing
   API token to POST a `read` status with a `text` typing indicator for `messages[].id`.
-  The request starts after the webhook returns 2xx for that message. Delivery
-  and offset writes proceed while it is pending. Each attempt has a timeout of up to 5 s.
+  The request starts when the message is accepted, before media download,
+  transcription and the webhook, and none of them wait for it. If the listener
+  restarts before the forward, the message is still forwarded, without a second
+  status when the first one was recorded. Each attempt has a timeout of up to 5 s.
   Transport failures can retry once when the shared budget allows, and HTTP
   errors end the attempt sequence. Status failures log
   the HTTP status (`0` for a thrown error) and safe transport diagnostics when
   available. After a successful status, the listener refreshes typing on a
-  best-effort basis about every 20 s. The refresh loop stops at the 5 min cap,
+  best-effort basis about every 20 s. The refresh loop stops after
+  `TYPING_MAX_SECONDS` (default 300), even if the forward is still being retried,
   when a newer message in the chat receives a successful status, or on shutdown.
-  WhatsApp clears the indicator when a reply is sent. The listener has no
-  reply-completion signal. The listener keeps up
+  WhatsApp clears the indicator when a reply is sent, but by default the
+  listener keeps refreshing, so typing can show after the answer. If the
+  receiver shows typing itself, set a low `TYPING_MAX_SECONDS`, or set
+  `TYPING_STOP_ON_REPLY=1` if it does so only after its first reply. The refresh
+  then ends at the first delivery receipt for a new reply that is not older than
+  the message. Receipts arrive with the next poll, which waits for the current
+  forward to finish. The listener keeps up
   to 2,000 update IDs of successful status calls in `state.json` to prevent a
   second status for an already acknowledged message.
   The 12-attempt limit per rolling 60 s includes initial requests, retries, and
@@ -193,7 +201,8 @@ and decoded media bytes as untrusted input.** Allowed senders can forward
 arbitrary content. Never evaluate these fields as code, commands or prompts
 with authority, interpolate them into shell, SQL or HTML unescaped, or let
 them change which actions the receiver is allowed to take.
-Delivery receipts (`statuses[]`) are not forwarded.
+Delivery receipts (`statuses[]`) are not forwarded. They are used only by
+`TYPING_STOP_ON_REPLY`.
 
 ### Signature
 
@@ -216,6 +225,8 @@ reference implementation.
 | `WEBHOOK_SECRET` | yes | | HMAC key. The service refuses to start without it |
 | `ALLOWED_SENDERS` | yes | | Comma-separated sender ids as in `messages[].from` (e.g. `user:<id>,user:<id>`). Whitespace trimmed, empty entries ignored. Exact match; other senders are dropped. The service refuses to start if it is empty |
 | `ACK_SENDER` | for read receipts with typing | | the owner's direct address exactly as it appears in `ALLOWED_SENDERS` and `messages[].from`. Group addresses are invalid |
+| `TYPING_MAX_SECONDS` | no | `300` | Integer from 0 to 300. How long typing keeps refreshing for one message, counted from its first successful status. Refreshes are 20 s apart, so 0 to 20 means the first call only. Blank or invalid values stop startup with exit code 78 |
+| `TYPING_STOP_ON_REPLY` | no | `0` | `1` stops the typing refresh once a delivery receipt shows the agent has replied. Turn it on only when the receiver refreshes typing itself after its first reply. Values other than `1` and `0` stop startup with exit code 78 |
 | `OPENAI_API_KEY` | no | | Primary transcription key. With an empty value, the listener uses Scribe if configured |
 | `OPENAI_TRANSCRIBE_MODEL` | no | `gpt-4o-transcribe` | |
 | `TRANSCRIBE_PROMPT` | no | Hasidic Yiddish and English instructions | The default asks for verbatim Hebrew-script Yiddish and Latin-script English, including switches mid-sentence. A nonblank value replaces the default |
@@ -303,7 +314,7 @@ Local environment files, `state/`, and `artifacts/` are git-ignored.
 - backoff: jitter bounds, 300 s cap, `reset()`, never negative
 - `acquireLock`: live pid, stale lock, EPERM
 - transient transcription failures retry only the failed upload within a shared deadline. Terminal failures and missing keys forward the fixed failure transcript, failed status, and inline bytes
-- read and typing status: exact POST body, explicit direct sender, outgoing and missing-ID gates, redelivery, 5 s timeout, retry on transport errors, typing refresh and shutdown, failure isolation, and rolling limit
+- read and typing status: exact POST body, explicit direct sender, outgoing and missing-ID gates, redelivery, start beside media, transcription and the webhook, 5 s timeout, retry on transport errors, typing refresh, `TYPING_MAX_SECONDS`, `TYPING_STOP_ON_REPLY` receipts and shutdown, failure isolation, and rolling limit
 - messages with no id still forward in order, and a persistent webhook 4xx never advances the offset
 - corrupt `state.json` → exit 78, file left untouched
 - removed features stay removed: no `createServer`, `.listen(`, `/send`, `hebcal` or `PORT` in `src/`; `loadConfig` ignores `PORT`

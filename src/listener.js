@@ -11,7 +11,11 @@
 //  * Only messages whose `from` is in ALLOWED_SENDERS are forwarded. Others
 //    are dropped (no media download, no webhook call) and the offset still
 //    advances past them. Logs carry the message id and a count, never the sender.
-//  * After webhook 2xx, start a best-effort read and typing status for new inbound owner messages.
+//  * A new inbound owner message starts a best-effort read and typing status as
+//    soon as it is accepted, beside media, transcription and the webhook. It
+//    never delays the forward. Typing refreshes for at most `typingMaxSeconds`.
+//  * With `typingStopOnReply`, a delivery receipt for a new outbound message to
+//    ACK_SENDER ends the refresh. Receipts never affect forwarding or offsets.
 //  * 409 (another poller), 429 (Retry-After honoured, clamped to 1-300 s plus
 //    jitter) and 5xx back off.
 
@@ -20,7 +24,7 @@ import { mkdir, utimes, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Backoff, RollingWindow, retryAfterDelay, realSleep } from './backoff.js';
 import { signatureHeader, SIGNATURE_HEADER } from './sign.js';
-import { ApiError, MediaDownloadError, inboundMessages, MAX_POLL_TIMEOUT_S } from './whatsapp.js';
+import { ApiError, MediaDownloadError, deliveryReceipts, inboundMessages, MAX_POLL_TIMEOUT_S } from './whatsapp.js';
 import { DEFAULT_MEDIA_INLINE_MAX_BYTES, MAX_TRANSCRIBE_BYTES, mediaExtension, mediaSize, mediaType, sha256Hex } from './media.js';
 import { TranscriptionError } from './transcribe.js';
 
@@ -29,7 +33,8 @@ const MAX_STATUS_CALLS_PER_MINUTE = 12;
 const BACKGROUND_STATUS_WINDOW_LIMIT = 8;
 const ACK_TIMEOUT_MS = 5_000;
 const TYPING_REFRESH_MS = 20_000;
-const TYPING_MAX_MS = 5 * 60_000;
+export const MAX_TYPING_SECONDS = 300;
+const MAX_SEEN_OUTBOUND_IDS = 1_000;
 const ACK_ERROR_NAMES = new Set(['Error', 'TypeError', 'AbortError', 'TimeoutError', 'DOMException', 'AggregateError']);
 const ACK_ERROR_CODES = new Set([
   ...Object.keys(osConstants.errno), 'ABORT_ERR', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NONAME', 'ENOTFOUND',
@@ -56,6 +61,12 @@ export function messageKind(msg) {
 function timestampMs(timestamp) {
   const ms = Number(timestamp) * 1000;
   return ms > 0 && ms <= 8.64e15 ? ms : null;
+}
+
+/** Unix seconds as a string (the manual's form) or number, in ms. Null if malformed. */
+function unixTimeMs(timestamp) {
+  const valid = typeof timestamp === 'number' || (typeof timestamp === 'string' && /^\d+$/.test(timestamp));
+  return valid ? timestampMs(timestamp) : null;
 }
 
 function ackErrorDetails(err) {
@@ -110,7 +121,7 @@ export function createListener({
   fetch = globalThis.fetch, now = () => Date.now(), sleep = realSleep,
   pollsPerMinute = 14, pollTimeoutS = MAX_POLL_TIMEOUT_S, startMode = 'new',
   transcribeAttempts = 4, backoffOpts = {}, mediaInlineMaxBytes = DEFAULT_MEDIA_INLINE_MAX_BYTES,
-  heartbeatFile,
+  heartbeatFile, typingMaxSeconds = MAX_TYPING_SECONDS, typingStopOnReply = false,
 }) {
   if (!webhookUrl) throw new Error('WEBHOOK_URL is required');
   if (!webhookSecret) throw new Error('WEBHOOK_SECRET is required');
@@ -120,7 +131,9 @@ export function createListener({
   if (!ackEnabled) log.warn('ack_disabled', { reason: 'ACK_SENDER must be an allowlisted direct address' });
   const polls = new RollingWindow(Math.min(MAX_POLLS_PER_MINUTE, Math.max(1, pollsPerMinute)));
   const statusCalls = new RollingWindow(MAX_STATUS_CALLS_PER_MINUTE);
+  // update_id -> { typing, done }. `typing` is { updateId, sequence, sentAtMs, replied }.
   const pendingAcks = new Map();
+  const seenOutboundIds = new Set();
   const activeRefreshes = new Set();
   // Only the configured direct ACK_SENDER has a typing job.
   let typingJob = null;
@@ -195,16 +208,18 @@ export function createListener({
     refreshController.abort();
   }
 
-  function startTypingRefresh(updateId, sequence) {
+  function startTypingRefresh(typing) {
+    const { updateId, sequence } = typing;
     // Keep the latest success even after its job expires, in case an older ack is still pending.
     if (signal.aborted || sequence <= latestTypingSequence) return;
     latestTypingSequence = sequence;
     cancelTypingRefresh();
+    if (typing.replied) return;
     const refreshController = new AbortController();
     const requestSignal = AbortSignal.any([signal, refreshController.signal]);
-    const job = { updateId, refreshController, timer: null };
+    const job = { typing, refreshController, timer: null };
     typingJob = job;
-    const deadline = now() + TYPING_MAX_MS;
+    const deadline = now() + typingMaxSeconds * 1000;
 
     async function refresh() {
       const startedAt = now();
@@ -233,10 +248,54 @@ export function createListener({
     schedule(now() + TYPING_REFRESH_MS);
   }
 
-  async function acknowledge(updateId, sequence) {
+  /** Replies to ACK_SENDER that this batch reports for the first time, as { change, atMs }. */
+  function newReplies(body) {
+    const replies = [];
+    for (const { receipt, change } of deliveryReceipts(body)) {
+      const { id, status, recipient_id: recipient, timestamp } = receipt ?? {};
+      const atMs = unixTimeMs(timestamp);
+      if (typeof id !== 'string' || !id || typeof recipient !== 'string' || atMs === null) continue;
+      if (status !== 'delivered' && status !== 'read') continue;
+      if (seenOutboundIds.has(id)) continue;
+      seenOutboundIds.add(id);
+      if (seenOutboundIds.size > MAX_SEEN_OUTBOUND_IDS) seenOutboundIds.delete(seenOutboundIds.values().next().value);
+      if (recipient === ackSender) replies.push({ change, atMs });
+    }
+    return replies;
+  }
+
+  function logTypingStopped() {
+    log.info('typing_stopped', { reason: 'reply_receipt' });
+  }
+
+  /** Stop typing for messages of earlier batches that these replies are not older than. */
+  function stopAnsweredTyping(replies) {
+    const answered = ({ sentAtMs }) => sentAtMs !== null && replies.some(({ atMs }) => atMs >= sentAtMs);
+    let stopped = false;
+    for (const { typing } of pendingAcks.values()) {
+      if (typing.replied || !answered(typing)) continue;
+      typing.replied = true; // The first call finishes, but no refresh starts after it.
+      stopped = true;
+    }
+    if (typingJob && answered(typingJob.typing)) {
+      cancelTypingRefresh();
+      stopped = true;
+    }
+    if (stopped) logTypingStopped();
+  }
+
+  /** Whether a reply in the same batch came after this message. */
+  function answeredInBatch(replies, change, sentAtMs) {
+    // Messages and receipts of one change are separate lists, so only a later time shows the order.
+    return sentAtMs !== null && replies.some((reply) => reply.change === change
+      ? reply.atMs > sentAtMs : reply.change > change && reply.atMs >= sentAtMs);
+  }
+
+  async function acknowledge(typing) {
+    const { updateId } = typing;
     const status = await sendStatus(updateId);
     if (status === null) return;
-    startTypingRefresh(updateId, sequence);
+    startTypingRefresh(typing);
     try {
       store.commit((s) => { s.acked.push(updateId); });
     } catch {
@@ -246,12 +305,14 @@ export function createListener({
     log.info('ack_sent', { status });
   }
 
-  function startAck(updateId) {
-    if (signal.aborted || pendingAcks.has(updateId) || typingJob?.updateId === updateId || store.isAcked(updateId)) return;
-    const pending = acknowledge(updateId, ++ackSequence)
+  function startAck(updateId, sentAtMs, replied) {
+    if (signal.aborted || pendingAcks.has(updateId) || typingJob?.typing.updateId === updateId || store.isAcked(updateId)) return;
+    const typing = { updateId, sequence: ++ackSequence, sentAtMs, replied };
+    if (replied) logTypingStopped();
+    const done = acknowledge(typing)
       .catch(() => { log.warn('ack_task_failed'); })
       .finally(() => pendingAcks.delete(updateId));
-    pendingAcks.set(updateId, pending);
+    pendingAcks.set(updateId, { typing, done });
   }
 
   async function downloadFor(mediaId, retainBytes) {
@@ -421,7 +482,17 @@ export function createListener({
   async function handleBatch(body) {
     let n = 0;
     let dropped = 0;
-    for (const msg of inboundMessages(body)) {
+    // Read up front, so a pending forward does not hold back a stop.
+    let replies = [];
+    if (typingStopOnReply && ackEnabled) {
+      try {
+        replies = newReplies(body);
+        stopAnsweredTyping(replies);
+      } catch {
+        log.warn('receipt_scan_failed');
+      }
+    }
+    for (const { msg, change } of inboundMessages(body)) {
       n++;
       const updateId = String(msg?.id ?? '');
       if (!updateId) log.warn('message_without_id');
@@ -442,6 +513,15 @@ export function createListener({
         stats.skipped++;
         continue;
       }
+      if (updateId && ackEnabled && from === ackSender && msg.fromMe !== true) {
+        try {
+          const sentAtMs = unixTimeMs(msg.timestamp);
+          // Not awaited: the forward never waits for typing.
+          startAck(updateId, sentAtMs, answeredInBatch(replies, change, sentAtMs));
+        } catch {
+          log.warn('ack_task_failed');
+        }
+      }
       if (heartbeatFile) await heartbeat();
       const kind = messageKind(msg);
       const prepared = kind === 'voice' || ATTACHMENT_TYPES.has(kind) ? await prepareMedia(msg[msg.type], kind, updateId) : {};
@@ -452,13 +532,6 @@ export function createListener({
       const timestamp = msg.timestamp;
       const receivedAtMs = typeof timestamp === 'string' || typeof timestamp === 'number' ? timestampMs(timestamp) : null;
       if (!(await forward(payload, receivedAtMs))) return false;
-      if (updateId && ackEnabled && from === ackSender && msg.fromMe !== true) {
-        try {
-          startAck(updateId);
-        } catch {
-          log.warn('ack_task_failed');
-        }
-      }
       if (updateId) store.commit((s) => { s.delivered.push(updateId); });
       stats.forwarded++;
     }
@@ -512,7 +585,7 @@ export function createListener({
     } finally {
       // Finish ack writes and refresh cleanup before the service releases its state lock.
       stop();
-      await Promise.allSettled([...pendingAcks.values(), ...activeRefreshes]);
+      await Promise.allSettled([...[...pendingAcks.values()].map(({ done }) => done), ...activeRefreshes]);
     }
     log.info('listener_stopped', { ...stats });
   }

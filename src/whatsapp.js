@@ -102,12 +102,30 @@ async function readMediaMetadata(res, signal) {
   }
 }
 
-/** Iterate inbound messages of a GET /updates response, in order. */
-export function* inboundMessages(body) {
+/** Iterate the change values of a GET /updates response, in order. */
+function* changeValues(body) {
   for (const entry of body?.entry ?? []) {
-    for (const change of entry?.changes ?? []) {
-      for (const msg of change?.value?.messages ?? []) yield msg;
+    for (const change of entry?.changes ?? []) yield change?.value;
+  }
+}
+
+/** Iterate inbound messages in order, each with the index of the change it came in. */
+export function* inboundMessages(body) {
+  let change = 0;
+  for (const value of changeValues(body)) {
+    for (const msg of value?.messages ?? []) yield { msg, change };
+    change++;
+  }
+}
+
+/** Iterate delivery receipts in order, with the same change index. Anything but a list is ignored. */
+export function* deliveryReceipts(body) {
+  let change = 0;
+  for (const value of changeValues(body)) {
+    if (Array.isArray(value?.statuses)) {
+      for (const receipt of value.statuses) yield { receipt, change };
     }
+    change++;
   }
 }
 

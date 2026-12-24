@@ -275,3 +275,105 @@ test('config: missing or empty ALLOWED_SENDERS is an error naming the var, never
   const other = loadConfig({ ...base, ALLOWED_SENDERS: 'user:SHOULD-NOT-APPEAR', WEBHOOK_SECRET: '' });
   assert.ok(!other.errors.join(' ').includes('SHOULD-NOT-APPEAR'));
 });
+
+test('config: TYPING_MAX_SECONDS defaults to 300 and accepts whole numbers from 0 to 300', () => {
+  for (const [value, expected] of [[undefined, 300], ['0', 0], [' 45 ', 45], ['300', 300]]) {
+    const { cfg, errors } = loadConfig({ ...base, TYPING_MAX_SECONDS: value });
+    assert.deepEqual(errors, []);
+    assert.equal(cfg.typingMaxSeconds, expected);
+  }
+});
+
+test('config: malformed or out-of-range TYPING_MAX_SECONDS exits 78 before polling', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  const noNetwork = 'data:text/javascript,globalThis.fetch%3D()%3D%3Eprocess.exit(99)';
+  const error = 'TYPING_MAX_SECONDS must be an integer from 0 to 300';
+  for (const value of ['', ' ', '-1', '301', '1.5', '1e2', '0x10', 'INVALID-PRIVATE-VALUE']) {
+    assert.deepEqual(loadConfig({ ...base, TYPING_MAX_SECONDS: value }).errors, [error], JSON.stringify(value));
+  }
+  const result = spawnSync(process.execPath, ['--import', noNetwork, main], {
+    env: { ...base, STATE_DIR: tmpDir(), TYPING_MAX_SECONDS: 'INVALID-PRIVATE-VALUE' }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(result.status, 78);
+  assert.ok(result.stdout.includes(error));
+  assert.doesNotMatch(result.stdout + result.stderr, /INVALID-PRIVATE-VALUE|listener_started/);
+});
+
+test('startup: TYPING_MAX_SECONDS reaches the listener', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  // Report whether a 20 s refresh was scheduled after one acknowledged message.
+  const preload = `
+    const nativeSetTimeout = globalThis.setTimeout;
+    let statuses = 0;
+    let refreshes = 0;
+    let polls = 0;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms > 15_000 && ms <= 20_000) refreshes++;
+      return nativeSetTimeout(fn, ms, ...args);
+    };
+    globalThis.fetch = async (input) => {
+      const { pathname } = new URL(input);
+      if (pathname.endsWith('/statuses')) statuses++;
+      if (!pathname.endsWith('/updates')) return new Response(null, { status: 204 });
+      if (++polls > 1) {
+        nativeSetTimeout(() => { console.log(JSON.stringify({ statuses, refreshes })); process.exit(0); }, 50);
+        return new Promise(() => {});
+      }
+      const message = { from: 'user:111', id: 'wamid.test', timestamp: '1796749200', type: 'text', text: { body: 'x' } };
+      return Response.json({ entry: [{ changes: [{ value: { messages: [message] } }] }], next_offset: 1 });
+    };
+  `;
+  for (const [value, refreshes] of [['0', 0], ['300', 1]]) {
+    const { stdout } = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, main], {
+      env: { ...base, ACK_SENDER: 'user:111', START_MODE: 'all', STATE_DIR: tmpDir(), TYPING_MAX_SECONDS: value },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)), { statuses: 1, refreshes });
+  }
+});
+
+test('config: TYPING_STOP_ON_REPLY defaults to off and accepts 1 or 0', () => {
+  for (const [value, expected] of [[undefined, false], ['0', false], ['1', true], [' 1 ', true]]) {
+    const { cfg, errors } = loadConfig({ ...base, TYPING_STOP_ON_REPLY: value });
+    assert.deepEqual(errors, []);
+    assert.equal(cfg.typingStopOnReply, expected);
+  }
+});
+
+test('config: any other TYPING_STOP_ON_REPLY exits 78 before polling', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  const noNetwork = 'data:text/javascript,globalThis.fetch%3D()%3D%3Eprocess.exit(99)';
+  const error = 'TYPING_STOP_ON_REPLY must be 1 or 0';
+  for (const value of ['', ' ', '2', '-1', '01', '1.0', 'true', 'yes', 'INVALID-PRIVATE-VALUE']) {
+    assert.deepEqual(loadConfig({ ...base, TYPING_STOP_ON_REPLY: value }).errors, [error], JSON.stringify(value));
+  }
+  const result = spawnSync(process.execPath, ['--import', noNetwork, main], {
+    env: { ...base, STATE_DIR: tmpDir(), TYPING_STOP_ON_REPLY: 'INVALID-PRIVATE-VALUE' }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(result.status, 78);
+  assert.ok(result.stdout.includes(error));
+  assert.doesNotMatch(result.stdout + result.stderr, /INVALID-PRIVATE-VALUE|listener_started/);
+});
+
+test('startup: TYPING_STOP_ON_REPLY reaches the listener', () => {
+  const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
+  const preload = `
+    let polls = 0;
+    globalThis.fetch = async (input) => {
+      if (!new URL(input).pathname.endsWith('/updates')) return new Response(null, { status: 204 });
+      if (++polls > 2) process.exit(0);
+      const value = polls === 1
+        ? { messages: [{ from: 'user:111', id: 'wamid.test', timestamp: '1796749200', type: 'text', text: { body: 'x' } }] }
+        : { statuses: [{ id: 'wamid.reply', status: 'delivered', recipient_id: 'user:111', timestamp: '1796749205' }] };
+      return Response.json({ entry: [{ changes: [{ value }] }], next_offset: polls });
+    };
+  `;
+  for (const [value, expected] of [['0', false], ['1', true]]) {
+    const { status, stdout } = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, main], {
+      env: { ...base, ACK_SENDER: 'user:111', START_MODE: 'all', STATE_DIR: tmpDir(), TYPING_STOP_ON_REPLY: value },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(status, 0);
+    assert.equal(stdout.includes('"typing_stopped"'), expected);
+  }
+});

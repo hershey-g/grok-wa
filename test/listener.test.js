@@ -505,7 +505,7 @@ test('messages without ids are logged and forwarded in order without status call
   await boot(s);
   await s.listener.pollOnce();
   const posts = s.fetch.calls.filter((c) => c.method === 'POST');
-  assert.deepEqual(posts.map((c) => c.url), [WEBHOOK, WEBHOOK, WEBHOOK, `${API}/statuses`]);
+  assert.deepEqual(posts.map((c) => c.url), [WEBHOOK, WEBHOOK, `${API}/statuses`, WEBHOOK]);
   const hooks = posts.filter((c) => isWebhook(c.url));
   assert.deepEqual(hooks.map((c) => {
     const { update_id, text } = JSON.parse(c.body);
